@@ -120,7 +120,8 @@ kernel void trie_tokenizer_chunked(
     uint node = first_byte + TRIE_ROOT_NODE_OFFSET;
     uint best_token = first_byte;
     uint best_end = pos + 1u;
-    uint cursor = pos + 1u;
+    bool root_has_child = (params.root_has_children[first_byte >> 5u] & (1u << (first_byte & 31u))) != 0u;
+    uint cursor = root_has_child ? (pos + 1u) : chunk_end;
 
     while (pos < chunk_end) {
         uint child = INVALID_TOKEN;
@@ -156,7 +157,8 @@ kernel void trie_tokenizer_chunked(
                 node = first_byte + TRIE_ROOT_NODE_OFFSET;
                 best_token = first_byte;
                 best_end = pos + 1u;
-                cursor = pos + 1u;
+                bool root_has_child = (params.root_has_children[first_byte >> 5u] & (1u << (first_byte & 31u))) != 0u;
+                cursor = root_has_child ? (pos + 1u) : chunk_end;
             }
         }
     }
@@ -165,7 +167,7 @@ kernel void trie_tokenizer_chunked(
 }
 
 
-/* Exclusive scan of `counts[0..<num_chunks]` in one threadgroup; writes the total to `total_out[0]`. */
+/* Exclusive scan of `counts[0..<num_chunks]` in one threadgroup (4 items/thread); writes total to `total_out[0]`. */
 [[required_threads_per_threadgroup(WORKGROUP_SIZE)]]
 kernel void prefix_sum(
     uint local_id [[thread_position_in_threadgroup]],
@@ -181,15 +183,26 @@ kernel void prefix_sum(
     const uint count = params.num_chunks;
     uint running_total = 0u;
 
-    for (uint base = 0u; base < count; base += WORKGROUP_SIZE) {
-        uint index = base + local_id;
-        uint value = (index < count) ? counts[index] : 0u;
-        uint block_total = 0u;
-        uint local_offset = threadgroup_exclusive_scan_256(value, simd_id, lane_id, shared_sums, block_total);
+    for (uint base = 0u; base < count; base += BLOCK_ITEMS) {
+        uint idx0 = base + local_id * ITEMS_PER_THREAD;
+        uint v0 = (idx0 + 0u < count) ? counts[idx0 + 0u] : 0u;
+        uint v1 = (idx0 + 1u < count) ? counts[idx0 + 1u] : 0u;
+        uint v2 = (idx0 + 2u < count) ? counts[idx0 + 2u] : 0u;
+        uint v3 = (idx0 + 3u < count) ? counts[idx0 + 3u] : 0u;
 
-        if (index < count) {
-            offsets[index] = running_total + local_offset;
-        }
+        uint s1 = v0;
+        uint s2 = s1 + v1;
+        uint s3 = s2 + v2;
+        uint my_sum = s3 + v3;
+
+        uint block_total = 0u;
+        uint local_offset = threadgroup_exclusive_scan_256(my_sum, simd_id, lane_id, shared_sums, block_total);
+        uint off = running_total + local_offset;
+
+        if (idx0 + 0u < count) { offsets[idx0 + 0u] = off; }
+        if (idx0 + 1u < count) { offsets[idx0 + 1u] = off + s1; }
+        if (idx0 + 2u < count) { offsets[idx0 + 2u] = off + s2; }
+        if (idx0 + 3u < count) { offsets[idx0 + 3u] = off + s3; }
 
         running_total += block_total;
         threadgroup_barrier(mem_flags::mem_threadgroup);

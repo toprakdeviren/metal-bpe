@@ -14,6 +14,9 @@ import Metal
 
 final class TokenDecoder {
     private static let blockTokens = 1024
+    private static let targetPassBytes = 16 << 20
+    private static let maxPassTokens = 1 << 20
+    private static let byteBudgetThreshold = 64
 
     let engine: Engine
     private let blockSums: MTLComputePipelineState
@@ -21,9 +24,11 @@ final class TokenDecoder {
     private let scatter: MTLComputePipelineState
     private let vocabBytes: MTLBuffer
     private let vocabOffsets: MTLBuffer
+    private let vocabOffsetsHost: [UInt32]
     private let vocabSize: UInt32
     private let maxEntryLength: Int
     private let passTokens: Int
+    private let useByteBudget: Bool
     private let slots: [Slot]
 
 
@@ -59,8 +64,19 @@ final class TokenDecoder {
 
         let longestEntry = max(1, vocab.maxEntryLength)
         self.maxEntryLength = longestEntry
-        let defaultPassTokens = min(1 << 20, max(1, (16 << 20) / longestEntry))
-        self.passTokens = max(1, passTokens ?? defaultPassTokens)
+        if let explicitPassTokens = passTokens {
+            self.useByteBudget = false
+            self.vocabOffsetsHost = []
+            self.passTokens = max(1, explicitPassTokens)
+        } else if longestEntry > Self.byteBudgetThreshold {
+            self.useByteBudget = true
+            self.vocabOffsetsHost = vocab.offsets
+            self.passTokens = Self.maxPassTokens
+        } else {
+            self.useByteBudget = false
+            self.vocabOffsetsHost = []
+            self.passTokens = min(Self.maxPassTokens, max(1, Self.targetPassBytes / longestEntry))
+        }
         self.slots = [try Slot(engine: engine), try Slot(engine: engine)]
     }
 
@@ -84,9 +100,14 @@ final class TokenDecoder {
             let totalIds = idBuffer.count
             let base = idBuffer.baseAddress!
 
-            if totalIds <= passTokens {
+            if !useByteBudget && totalIds <= passTokens {
                 let slot = slots[0]
-                let commandBuffer = try submitPass(slot: slot, from: base, count: totalIds)
+                let commandBuffer = try submitPass(
+                    slot: slot,
+                    from: base,
+                    count: totalIds,
+                    outputBytes: totalIds * maxEntryLength
+                )
                 onSubmitted?(commandBuffer)
                 commandBuffer.waitUntilCompleted()
                 try validate(commandBuffer)
@@ -124,13 +145,42 @@ final class TokenDecoder {
                 }
             }
 
+            let vocabLimit = UInt32(vocabSize)
+
             while offset < totalIds {
-                let sliceCount = min(passTokens, totalIds - offset)
+                let sliceCount: Int
+                let sliceOutputBytes: Int
+
+                if useByteBudget {
+                    let maxCount = min(passTokens, totalIds - offset)
+                    var count = 0
+                    var bytes = 0
+                    vocabOffsetsHost.withUnsafeBufferPointer { offsetsPtr in
+                        while count < maxCount {
+                            let tid = base[offset + count]
+                            let len = (tid < vocabLimit)
+                                ? Int(offsetsPtr[Int(tid) + 1] &- offsetsPtr[Int(tid)])
+                                : 0
+                            if count > 0 && bytes + len > Self.targetPassBytes {
+                                break
+                            }
+                            bytes += len
+                            count += 1
+                        }
+                    }
+                    sliceCount = count
+                    sliceOutputBytes = max(1, bytes)
+                } else {
+                    sliceCount = min(passTokens, totalIds - offset)
+                    sliceOutputBytes = sliceCount * maxEntryLength
+                }
+
                 let slot = slots[currentSlot]
                 let commandBuffer = try submitPass(
                     slot: slot,
                     from: base.advanced(by: offset),
-                    count: sliceCount
+                    count: sliceCount,
+                    outputBytes: sliceOutputBytes
                 )
                 onSubmitted?(commandBuffer)
 
@@ -158,7 +208,8 @@ final class TokenDecoder {
     private func submitPass(
         slot: Slot,
         from source: UnsafePointer<UInt32>,
-        count: Int
+        count: Int,
+        outputBytes: Int
     ) throws -> MTLCommandBuffer {
         let blockCount = (count + Self.blockTokens - 1) / Self.blockTokens
 
@@ -167,7 +218,7 @@ final class TokenDecoder {
             .copyMemory(from: source, byteCount: count * 4)
         try engine.growBuffer(&slot.blockSums, to: blockCount * 4, minimum: 4096, tailPadding: 0)
         try engine.growBuffer(&slot.blockPrefix, to: blockCount * 4, minimum: 4096, tailPadding: 0)
-        try engine.growBuffer(&slot.output, to: count * maxEntryLength, minimum: 4096, tailPadding: 0)
+        try engine.growBuffer(&slot.output, to: outputBytes, minimum: 4096, tailPadding: 0)
         slot.totalBytes.contents().storeBytes(of: UInt32(0), as: UInt32.self)
 
         let commandBuffer = try engine.makeCommandBuffer()

@@ -169,7 +169,7 @@ struct IterState {
 /* Device-wide atomic counters and dirty-block bitmap for one training run. */
 struct GlobalAtomics {
     atomic_uint error_flag;
-    atomic_uint symbol_total;
+    uint _pad_symbol_total;
     atomic_uint list_top;
     atomic_uint log_top;
     atomic_uint new_lists;
@@ -210,6 +210,7 @@ struct TrieParams {
     uint chunk_size;
     uint _pad;
     uint boundary[8];
+    uint root_has_children[8];
 };
 
 

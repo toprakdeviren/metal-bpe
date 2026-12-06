@@ -122,6 +122,7 @@ struct TrieParams {
     var chunk_size: UInt32
     var _pad: UInt32 = 0
     var boundary: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
+    var root_has_children: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
 }
 
 

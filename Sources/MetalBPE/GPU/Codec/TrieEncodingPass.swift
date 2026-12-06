@@ -101,6 +101,7 @@ struct TrieEncodingPass {
     private let compact: MTLComputePipelineState
     private let transitions: MTLBuffer
     private let transitionShift: UInt32
+    private let rootHasChildren: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
     private let classes: MTLBuffer
     private let boundaryMasks: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
 
@@ -113,6 +114,7 @@ struct TrieEncodingPass {
         let table = try TrieCompiler.transitionTable(vocab: vocab)
         self.transitions = try engine.makeBuffer(bytes: table.slots)
         self.transitionShift = table.shift
+        self.rootHasChildren = table.rootHasChildren
         self.classes = try engine.makeBuffer(bytes: PreTokenizer.classTable)
         self.boundaryMasks = PreTokenizer.boundaryMasks
     }
@@ -125,7 +127,8 @@ struct TrieEncodingPass {
             input_length: UInt32(slot.byteCount),
             num_chunks: UInt32(slot.chunkCount),
             chunk_size: UInt32(slot.chunkSize),
-            boundary: boundaryMasks
+            boundary: boundaryMasks,
+            root_has_children: rootHasChildren
         )
         var prefixParams = PrefixSumParams(num_chunks: UInt32(slot.chunkCount))
         var compactParams = CompactTrieParams(num_chunks: UInt32(slot.chunkCount))
