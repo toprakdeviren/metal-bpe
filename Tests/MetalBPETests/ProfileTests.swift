@@ -101,3 +101,123 @@ struct ProfileTests {
         }
     }
 }
+
+// Production batched Wavefront training + in-memory codec profiler (zero disk write noise).
+//
+//     METALBPE_WAVE_PROFILE=1 METALBPE_PROFILE_INPUT=/path/to/enwik9 swift test -c release --filter BatchedProfile
+@Suite("BatchedProfile", .enabled(if: ProcessInfo.processInfo.environment["METALBPE_WAVE_PROFILE"] == "1"))
+struct BatchedProfileTests {
+    @Test func batchedProfile() throws {
+        let env = ProcessInfo.processInfo.environment
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let corpusURL = URL(fileURLWithPath: env["METALBPE_PROFILE_INPUT"] ?? "data/enwik9", relativeTo: root)
+        let sliceMB = Int(env["METALBPE_PROFILE_MB"] ?? "256") ?? 256
+        let engine = try Engine.shared()
+
+        let fh = try FileHandle(forReadingFrom: corpusURL)
+        defer { try? fh.close() }
+        let sliceData = try fh.read(upToCount: sliceMB << 20) ?? Data()
+        let bytes = [UInt8](sliceData)
+        print(String(format: "PROFILE_INPUT: %d MiB (%d bytes)", bytes.count >> 20, bytes.count))
+
+        // 1. WordCounter + LongWordPartition.scan
+        let wcT0 = CFAbsoluteTimeGetCurrent()
+        let layout = try WordCounter.wordLayoutGPU(in: bytes, engine: engine)
+        let wcMs = (CFAbsoluteTimeGetCurrent() - wcT0) * 1000
+        let partT0 = CFAbsoluteTimeGetCurrent()
+        let part = try LongWordPartition.scan(gpuWords: layout)
+        let partMs = (CFAbsoluteTimeGetCurrent() - partT0) * 1000
+        print(String(format: "PROFILE_DEDUP: wordLayoutGPU %.2f ms · LongWordPartition.scan %.3f ms · unique=%d wLong=%d nLong=%d",
+                     wcMs, partMs, layout.uniqueWords, part.wLong, part.nLong))
+
+        // 2. Production Batched Wavefront Training (16K and 64K)
+        var vocab16: Vocab!
+        for vocabTarget in [16384, 65536] {
+            var gpuRuns: [Double] = []
+            var wallRuns: [Double] = []
+            var lastWaves = 0
+            var lastFP = ""
+            for _ in 0..<3 {
+                let cfg = TrainingConfiguration(targetVocabSize: vocabTarget)
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let res = try Trainer.train(bytes: bytes, configuration: cfg, engine: engine)
+                let wall = CFAbsoluteTimeGetCurrent() - t0
+                gpuRuns.append(res.gpuSeconds * 1000)
+                wallRuns.append(wall * 1000)
+                lastWaves = res.wavesExecuted
+                lastFP = res.vocab.fingerprint
+                if vocabTarget == 16384 { vocab16 = res.vocab }
+            }
+            gpuRuns.sort()
+            wallRuns.sort()
+            print(String(format: "PROFILE_TRAIN_%dK: gpu_med %.1f ms (min %.1f) · wall_med %.1f ms · waves=%d · fp=%@",
+                         vocabTarget / 1024, gpuRuns[1], gpuRuns[0], wallRuns[1], lastWaves, lastFP))
+        }
+
+        // 3. In-memory Greedy Encoding (32 MiB text + 16 MiB binary)
+        let encoder = try TrieEncoder(engine: engine, vocab: vocab16)
+        let textSlice = Array(bytes.prefix(32 << 20))
+        var encTextMs: [Double] = []
+        var encodedText: [UInt32] = []
+        for _ in 0..<5 {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            encodedText = try encoder.encode(bytes: textSlice)
+            encTextMs.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        }
+        encTextMs.sort()
+        let textGBs = Double(textSlice.count) / (encTextMs[2] / 1000) / 1e9
+        print(String(format: "PROFILE_ENCODE_TEXT_32M: med %.2f ms (%.2f GB/s) · tokens=%d",
+                     encTextMs[2], textGBs, encodedText.count))
+
+        var rngState: UInt64 = 0x123456789ABCDEF0
+        var binBytes = [UInt8](repeating: 0, count: 16 << 20)
+        for i in 0..<binBytes.count {
+            rngState ^= rngState << 13; rngState ^= rngState >> 7; rngState ^= rngState << 17
+            binBytes[i] = UInt8(truncatingIfNeeded: rngState)
+        }
+        var encBinMs: [Double] = []
+        for _ in 0..<5 {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            _ = try encoder.encode(bytes: binBytes)
+            encBinMs.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        }
+        encBinMs.sort()
+        let binGBs = Double(binBytes.count) / (encBinMs[2] / 1000) / 1e9
+        print(String(format: "PROFILE_ENCODE_BIN_16M: med %.2f ms (%.2f GB/s)", encBinMs[2], binGBs))
+
+        // 4. In-memory Decoding (normal 16K vocab vs 16K vocab with 1 unused 64 KiB entry)
+        let decoderNormal = try TokenDecoder(engine: engine, vocab: vocab16)
+        var decNormMs: [Double] = []
+        for _ in 0..<5 {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let out = try decoderNormal.decode(ids: encodedText)
+            decNormMs.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+            #expect(out.count == textSlice.count)
+        }
+        decNormMs.sort()
+        let decNormGBs = Double(textSlice.count) / (decNormMs[2] / 1000) / 1e9
+        print(String(format: "PROFILE_DECODE_NORMAL: med %.2f ms (%.2f GB/s) · ids=%d",
+                     decNormMs[2], decNormGBs, encodedText.count))
+
+        // Construct a vocab identical to vocab16 plus one unused 64 KiB entry.
+        var giantBytes = vocab16.bytes
+        var giantOffsets = vocab16.offsets
+        giantBytes.append(contentsOf: [UInt8](repeating: 0x41, count: 65536))
+        giantOffsets.append(UInt32(giantBytes.count))
+        let vocabGiant = Vocab(bytes: giantBytes, offsets: giantOffsets, maxEntryLength: 65536)
+
+        let decoderGiant = try TokenDecoder(engine: engine, vocab: vocabGiant)
+        var decGiantMs: [Double] = []
+        for _ in 0..<3 {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let out = try decoderGiant.decode(ids: encodedText)
+            decGiantMs.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+            #expect(out.count == textSlice.count)
+        }
+        decGiantMs.sort()
+        let decGiantGBs = Double(textSlice.count) / (decGiantMs[1] / 1000) / 1e9
+        print(String(format: "PROFILE_DECODE_GIANT_ENTRY: med %.2f ms (%.2f GB/s) · slowdown=%.1fx",
+                     decGiantMs[1], decGiantGBs, decGiantMs[1] / decNormMs[2]))
+    }
+}
