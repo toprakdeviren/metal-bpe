@@ -24,6 +24,27 @@ struct LongWordPartition {
     let nLong: Int
     let longStarts: [UInt32]
     let longWids: [UInt32]
+    let longStartsBuffer: MTLBuffer?
+    let longWidsBuffer: MTLBuffer?
+
+
+    init(
+        threshold: Int,
+        wLong: Int,
+        nLong: Int,
+        longStarts: [UInt32],
+        longWids: [UInt32],
+        longStartsBuffer: MTLBuffer? = nil,
+        longWidsBuffer: MTLBuffer? = nil
+    ) {
+        self.threshold = threshold
+        self.wLong = wLong
+        self.nLong = nLong
+        self.longStarts = longStarts
+        self.longWids = longWids
+        self.longStartsBuffer = longStartsBuffer
+        self.longWidsBuffer = longWidsBuffer
+    }
 
 
     static func validateTaggedBounds(uniqueWords: Int, nLong: Int64) throws {
@@ -47,6 +68,11 @@ struct LongWordPartition {
         let unique = gpuWords.uniqueWords
         try validateTaggedBounds(uniqueWords: unique, nLong: 0)
         let clampedT = UInt32(max(2, threshold))
+
+        if let cached = gpuWords.longPartition, cached.threshold == Int(clampedT) {
+            try validateTaggedBounds(uniqueWords: unique, nLong: Int64(cached.nLong))
+            return cached
+        }
 
         if unique == 0 {
             return LongWordPartition(
@@ -128,7 +154,7 @@ final class LongWordBuffers {
             n_long: UInt32(partition.nLong)
         )
         self.longState  = try engine.makeBuffer(bytes: [initState])
-        self.longStarts = try engine.makeBuffer(bytes: partition.longStarts)
-        self.longWids   = try engine.makeBuffer(bytes: partition.longWids)
+        self.longStarts = try partition.longStartsBuffer ?? engine.makeBuffer(bytes: partition.longStarts)
+        self.longWids   = try partition.longWidsBuffer ?? engine.makeBuffer(bytes: partition.longWids)
     }
 }

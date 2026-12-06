@@ -42,15 +42,26 @@ enum WordCounter {
         contentsOf url: URL,
         limit: Int?,
         fileSliceBytes: Int = fileSliceBytes,
+        longWordThreshold: Int = TrainingPipeline.defaultLongWordThreshold,
         engine: Engine
     ) throws -> GPUWordLayout {
         return try autoreleasepool {
-            return try streamFileIntoGPU(url, limit: limit, sliceBytes: fileSliceBytes, engine: engine)
+            return try streamFileIntoGPU(
+                url,
+                limit: limit,
+                sliceBytes: fileSliceBytes,
+                longWordThreshold: longWordThreshold,
+                engine: engine
+            )
         }
     }
 
 
-    static func wordLayoutGPU(in bytes: [UInt8], engine: Engine) throws -> GPUWordLayout {
+    static func wordLayoutGPU(
+        in bytes: [UInt8],
+        longWordThreshold: Int = TrainingPipeline.defaultLongWordThreshold,
+        engine: Engine
+    ) throws -> GPUWordLayout {
         return try autoreleasepool {
             let byteCount = bytes.count
 
@@ -60,7 +71,13 @@ enum WordCounter {
 
             try Tokenizer.checkInputSize(byteCount)
             let inputBuffer = try copyToInputBuffer(bytes, engine: engine)
-            return try countToGPU(input: inputBuffer, length: byteCount, initialSlots: nil, engine: engine)
+            return try countToGPU(
+                input: inputBuffer,
+                length: byteCount,
+                initialSlots: nil,
+                longWordThreshold: longWordThreshold,
+                engine: engine
+            )
         }
     }
 
@@ -77,6 +94,7 @@ enum WordCounter {
         _ url: URL,
         limit: Int?,
         sliceBytes requestedSliceBytes: Int,
+        longWordThreshold: Int,
         engine: Engine
     ) throws -> GPUWordLayout {
         let handle = try FileIO.openReadableFile(url)
@@ -105,7 +123,8 @@ enum WordCounter {
             classes: classes,
             kernels: kernels,
             slotCount: slotCount,
-            serializedSlices: true
+            serializedSlices: true,
+            longWordThreshold: longWordThreshold
         )
         defer {
             attempt.drainInFlightUnchecked()
@@ -187,6 +206,7 @@ enum WordCounter {
             input: inputBuffer,
             length: actualLength,
             initialSlots: slotCount << 1,
+            longWordThreshold: longWordThreshold,
             engine: engine
         )
     }
@@ -235,6 +255,7 @@ enum WordCounter {
         input: MTLBuffer,
         length byteCount: Int,
         initialSlots: Int?,
+        longWordThreshold: Int,
         engine: Engine
     ) throws -> GPUWordLayout {
         if byteCount == 0 {
@@ -252,7 +273,8 @@ enum WordCounter {
                 classes: classes,
                 kernels: kernels,
                 slotCount: slotCount,
-                serializedSlices: false
+                serializedSlices: false,
+                longWordThreshold: longWordThreshold
             )
 
             if let layout = try attempt.runFullBuffer(length: byteCount) {

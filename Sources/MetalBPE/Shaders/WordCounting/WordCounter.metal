@@ -382,14 +382,17 @@ kernel void wc_emit(
  * PACKING
  * ============================================================ */
 
-/* Total symbol length of each 1024-word block (`lengths` is zero-padded to whole blocks). */
+/* Total symbol length, long-word count, and long-word symbol length of each 1024-word block. */
 [[required_threads_per_threadgroup(WORKGROUP_SIZE)]]
 kernel void wc_len_block_sums(
     uint group_id [[threadgroup_position_in_grid]],
     uint local_id [[thread_position_in_threadgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
     device const uint4 *lengths [[buffer(0)]],
-    device uint *block_sums [[buffer(1)]]
+    device uint *block_sums [[buffer(1)]],
+    device uint *long_cnt_block_sums [[buffer(2)]],
+    device uint *long_sym_block_sums [[buffer(3)]],
+    constant uint &long_threshold [[buffer(4)]]
 ) {
     threadgroup uint shared_sums[SIMD_GROUPS_PER_TG];
 
@@ -399,10 +402,31 @@ kernel void wc_len_block_sums(
     if (local_id == 0u) {
         block_sums[group_id] = total;
     }
+
+    uint lcnt = uint(quad.x >= long_threshold)
+              + uint(quad.y >= long_threshold)
+              + uint(quad.z >= long_threshold)
+              + uint(quad.w >= long_threshold);
+    uint lsym = (quad.x >= long_threshold ? quad.x : 0u)
+              + (quad.y >= long_threshold ? quad.y : 0u)
+              + (quad.z >= long_threshold ? quad.z : 0u)
+              + (quad.w >= long_threshold ? quad.w : 0u);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total_lcnt = threadgroup_sum_256(lcnt, local_id, simd_id, shared_sums);
+    if (local_id == 0u) {
+        long_cnt_block_sums[group_id] = total_lcnt;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total_lsym = threadgroup_sum_256(lsym, local_id, simd_id, shared_sums);
+    if (local_id == 0u) {
+        long_sym_block_sums[group_id] = total_lsym;
+    }
 }
 
 
-/* Packs unique words into `ushort` symbol ids and `uint4(offset, length, count, 0)` metadata. */
+/* Packs unique words into `ushort` symbol ids, `uint4` metadata, and optional GPU long-word partition arrays. */
 [[required_threads_per_threadgroup(WORKGROUP_SIZE)]]
 kernel void wc_pack_words(
     uint group_id [[threadgroup_position_in_grid]],
@@ -416,7 +440,12 @@ kernel void wc_pack_words(
     device const uint *block_prefix [[buffer(4)]],
     device ushort *word_syms [[buffer(5)]],
     device uint4 *word_meta [[buffer(6)]],
-    constant uint &unique_count [[buffer(7)]]
+    constant uint &unique_count [[buffer(7)]],
+    device const uint *long_cnt_prefix [[buffer(8)]],
+    device const uint *long_sym_prefix [[buffer(9)]],
+    device uint *long_wids [[buffer(10)]],
+    device uint *long_starts [[buffer(11)]],
+    constant uint4 &long_params [[buffer(12)]]
 ) {
     threadgroup uint shared_sums[SIMD_GROUPS_PER_TG];
 
@@ -424,6 +453,36 @@ kernel void wc_pack_words(
     uint my_symbols = quad_lengths.x + quad_lengths.y + quad_lengths.z + quad_lengths.w;
     uint unused_total = 0u;
     uint local_offset = threadgroup_exclusive_scan_256(my_symbols, simd_id, lane_id, shared_sums, unused_total);
+
+    const uint long_threshold = long_params.x;
+    const uint w_long = long_params.y;
+    const uint n_long = long_params.z;
+
+    uint long_w_off = 0u;
+    uint long_s_off = 0u;
+
+    if (w_long > 0u) {
+        uint my_lcnt = uint(quad_lengths.x >= long_threshold)
+                     + uint(quad_lengths.y >= long_threshold)
+                     + uint(quad_lengths.z >= long_threshold)
+                     + uint(quad_lengths.w >= long_threshold);
+        uint my_lsym = (quad_lengths.x >= long_threshold ? quad_lengths.x : 0u)
+                     + (quad_lengths.y >= long_threshold ? quad_lengths.y : 0u)
+                     + (quad_lengths.z >= long_threshold ? quad_lengths.z : 0u)
+                     + (quad_lengths.w >= long_threshold ? quad_lengths.w : 0u);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint local_lcnt = threadgroup_exclusive_scan_256(my_lcnt, simd_id, lane_id, shared_sums, unused_total);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint local_lsym = threadgroup_exclusive_scan_256(my_lsym, simd_id, lane_id, shared_sums, unused_total);
+
+        long_w_off = long_cnt_prefix[group_id] + local_lcnt;
+        long_s_off = long_sym_prefix[group_id] + local_lsym;
+
+        if (group_id == 0u && local_id == 0u) {
+            long_starts[w_long] = n_long;
+        }
+    }
 
     uint base_word = group_id * BLOCK_ITEMS + local_id * ITEMS_PER_THREAD;
 
@@ -444,6 +503,13 @@ kernel void wc_pack_words(
         uint src_offset = in_offsets[word_id];
         uint count = in_counts[word_id];
         word_meta[word_id] = uint4(dst_offset, length, count, 0u);
+
+        if (w_long > 0u && length >= long_threshold) {
+            long_wids[long_w_off] = word_id;
+            long_starts[long_w_off] = long_s_off;
+            long_w_off++;
+            long_s_off += length;
+        }
 
         for (uint index = 0u; index < length; index++) {
             word_syms[dst_offset + index] = ushort(input[src_offset + index]);

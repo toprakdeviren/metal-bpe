@@ -45,6 +45,7 @@ final class WordCountingAttempt {
     private let classes: MTLBuffer
     private let kernels: WordCounterKernels
     private let slotCount: Int
+    private let longWordThreshold: UInt32
 
     private let keys: MTLBuffer
     private let counts: MTLBuffer
@@ -60,13 +61,15 @@ final class WordCountingAttempt {
         classes: MTLBuffer,
         kernels: WordCounterKernels,
         slotCount: Int,
-        serializedSlices: Bool
+        serializedSlices: Bool,
+        longWordThreshold: Int = TrainingPipeline.defaultLongWordThreshold
     ) throws {
         self.engine = engine
         self.input = input
         self.classes = classes
         self.kernels = kernels
         self.slotCount = slotCount
+        self.longWordThreshold = UInt32(max(2, longWordThreshold))
         self.keys = try engine.makeBuffer(length: slotCount * 4)
         self.counts = try engine.makeBuffer(length: slotCount * 4)
         self.stats = try engine.makeBuffer(length: 8)
@@ -260,6 +263,12 @@ final class WordCountingAttempt {
         let lenBlockSums = try engine.makeBuffer(length: lengthBlocks * 4)
         let lenBlockPrefix = try engine.makeBuffer(length: lengthBlocks * 4)
         let totalSymbolsOut = try engine.makeBuffer(length: 4)
+        let longCntBlockSums = try engine.makeBuffer(length: lengthBlocks * 4)
+        let longCntBlockPrefix = try engine.makeBuffer(length: lengthBlocks * 4)
+        let longSymBlockSums = try engine.makeBuffer(length: lengthBlocks * 4)
+        let longSymBlockPrefix = try engine.makeBuffer(length: lengthBlocks * 4)
+        let wLongOut = try engine.makeBuffer(length: 4)
+        let nLongOut = try engine.makeBuffer(length: 4)
 
         let emitCommandBuffer = try engine.makeCommandBuffer()
         let emitEncoder = try emitCommandBuffer.makeComputeEncoder()
@@ -278,9 +287,13 @@ final class WordCountingAttempt {
         emitEncoder.setBuffer(stats, offset: 0, index: 10)
         emitEncoder.dispatchThreadgroups(GPUDispatch.grid1D(bitmapBlocks), threadsPerThreadgroup: GPUDispatch.threadgroup256)
 
+        var thresholdArg = longWordThreshold
         emitEncoder.setComputePipelineState(kernels.lenBlockSums)
         emitEncoder.setBuffer(outLengths, offset: 0, index: 0)
         emitEncoder.setBuffer(lenBlockSums, offset: 0, index: 1)
+        emitEncoder.setBuffer(longCntBlockSums, offset: 0, index: 2)
+        emitEncoder.setBuffer(longSymBlockSums, offset: 0, index: 3)
+        emitEncoder.setBytes(&thresholdArg, length: 4, index: 4)
         emitEncoder.dispatchThreadgroups(GPUDispatch.grid1D(lengthBlocks), threadsPerThreadgroup: GPUDispatch.threadgroup256)
 
         var lengthScan = PrefixSumParams(num_chunks: UInt32(lengthBlocks))
@@ -288,6 +301,18 @@ final class WordCountingAttempt {
         emitEncoder.setBuffer(lenBlockSums, offset: 0, index: 0)
         emitEncoder.setBuffer(lenBlockPrefix, offset: 0, index: 1)
         emitEncoder.setBuffer(totalSymbolsOut, offset: 0, index: 2)
+        emitEncoder.setBytes(&lengthScan, length: MemoryLayout<PrefixSumParams>.stride, index: 3)
+        emitEncoder.dispatchThreadgroups(GPUDispatch.singleGroup, threadsPerThreadgroup: GPUDispatch.threadgroup256)
+
+        emitEncoder.setBuffer(longCntBlockSums, offset: 0, index: 0)
+        emitEncoder.setBuffer(longCntBlockPrefix, offset: 0, index: 1)
+        emitEncoder.setBuffer(wLongOut, offset: 0, index: 2)
+        emitEncoder.setBytes(&lengthScan, length: MemoryLayout<PrefixSumParams>.stride, index: 3)
+        emitEncoder.dispatchThreadgroups(GPUDispatch.singleGroup, threadsPerThreadgroup: GPUDispatch.threadgroup256)
+
+        emitEncoder.setBuffer(longSymBlockSums, offset: 0, index: 0)
+        emitEncoder.setBuffer(longSymBlockPrefix, offset: 0, index: 1)
+        emitEncoder.setBuffer(nLongOut, offset: 0, index: 2)
         emitEncoder.setBytes(&lengthScan, length: MemoryLayout<PrefixSumParams>.stride, index: 3)
         emitEncoder.dispatchThreadgroups(GPUDispatch.singleGroup, threadsPerThreadgroup: GPUDispatch.threadgroup256)
 
@@ -302,11 +327,18 @@ final class WordCountingAttempt {
             throw MetalBPEError.gpuUnavailable("wc_emit could not find a word it inserted")
         }
 
-        /* Pass 3: pack unique words into 16-bit `wordSyms` and `uint4` `wordMeta`. */
+        /* Pass 3: pack unique words into 16-bit `wordSyms`, `uint4` `wordMeta`, and optional GPU long-word partition. */
         let dedupedLength = Int(totalSymbolsOut.contents().load(as: UInt32.self))
+        let wLong = Int(wLongOut.contents().load(as: UInt32.self))
+        let nLong = Int(nLongOut.contents().load(as: UInt32.self))
+        try LongWordPartition.validateTaggedBounds(uniqueWords: uniqueCount, nLong: Int64(nLong))
+
         let wordSyms = try engine.makeBuffer(length: dedupedLength * MemoryLayout<UInt16>.stride)
         let wordMeta = try engine.makeBuffer(length: uniqueCount * 16)
+        let longWidsBuf: MTLBuffer? = (wLong > 0) ? try engine.makeBuffer(length: wLong * 4) : nil
+        let longStartsBuf: MTLBuffer? = (wLong > 0) ? try engine.makeBuffer(length: (wLong + 1) * 4) : nil
         var uniqueCountArg = UInt32(uniqueCount)
+        var longPackParams = SIMD4<UInt32>(longWordThreshold, UInt32(wLong), UInt32(nLong), 0)
 
         let packCommandBuffer = try engine.makeCommandBuffer()
         let packEncoder = try packCommandBuffer.makeComputeEncoder()
@@ -320,6 +352,11 @@ final class WordCountingAttempt {
         packEncoder.setBuffer(wordSyms, offset: 0, index: 5)
         packEncoder.setBuffer(wordMeta, offset: 0, index: 6)
         packEncoder.setBytes(&uniqueCountArg, length: 4, index: 7)
+        packEncoder.setBuffer(longCntBlockPrefix, offset: 0, index: 8)
+        packEncoder.setBuffer(longSymBlockPrefix, offset: 0, index: 9)
+        packEncoder.setBuffer(longWidsBuf ?? outOffsets, offset: 0, index: 10)
+        packEncoder.setBuffer(longStartsBuf ?? outCounts, offset: 0, index: 11)
+        packEncoder.setBytes(&longPackParams, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 12)
         packEncoder.dispatchThreadgroups(GPUDispatch.grid1D(lengthBlocks), threadsPerThreadgroup: GPUDispatch.threadgroup256)
 
         packEncoder.endEncoding()
@@ -327,12 +364,23 @@ final class WordCountingAttempt {
         packCommandBuffer.waitUntilCompleted()
         try packCommandBuffer.checkStatus(context: "word counter")
 
+        let partition = LongWordPartition(
+            threshold: Int(longWordThreshold),
+            wLong: wLong,
+            nLong: nLong,
+            longStarts: (wLong == 0) ? [0] : [],
+            longWids: [],
+            longStartsBuffer: longStartsBuf,
+            longWidsBuffer: longWidsBuf
+        )
+
         return GPUWordLayout(
             wordSyms: wordSyms,
             wordMeta: wordMeta,
             uniqueWords: uniqueCount,
             totalWords: totalWords,
-            dedupedLength: dedupedLength
+            dedupedLength: dedupedLength,
+            longPartition: partition
         )
     }
 }

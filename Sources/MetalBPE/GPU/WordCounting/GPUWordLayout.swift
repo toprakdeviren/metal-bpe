@@ -14,6 +14,24 @@ struct GPUWordLayout {
     let uniqueWords: Int
     let totalWords: Int
     let dedupedLength: Int
+    let longPartition: LongWordPartition?
+
+
+    init(
+        wordSyms: MTLBuffer,
+        wordMeta: MTLBuffer,
+        uniqueWords: Int,
+        totalWords: Int,
+        dedupedLength: Int,
+        longPartition: LongWordPartition? = nil
+    ) {
+        self.wordSyms = wordSyms
+        self.wordMeta = wordMeta
+        self.uniqueWords = uniqueWords
+        self.totalWords = totalWords
+        self.dedupedLength = dedupedLength
+        self.longPartition = longPartition
+    }
 
 
     static func empty(engine: Engine, totalWords: Int) throws -> GPUWordLayout {
@@ -22,7 +40,8 @@ struct GPUWordLayout {
             wordMeta: try engine.makeBuffer(length: 16),
             uniqueWords: 0,
             totalWords: totalWords,
-            dedupedLength: 0
+            dedupedLength: 0,
+            longPartition: nil
         )
     }
 }

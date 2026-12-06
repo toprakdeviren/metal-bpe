@@ -28,12 +28,24 @@ enum Trainer {
         )
 
         let dedupStart = CFAbsoluteTimeGetCurrent()
-        let words = try WordCounter.wordLayoutGPU(contentsOf: url, limit: maxBytes, engine: engine)
+        let words = try WordCounter.wordLayoutGPU(
+            contentsOf: url,
+            limit: maxBytes,
+            longWordThreshold: configuration.longWordThreshold,
+            engine: engine
+        )
         let dedupSeconds = CFAbsoluteTimeGetCurrent() - dedupStart
 
         return try train(
             gpuWords: words,
-            rebuildWords: { try WordCounter.wordLayoutGPU(contentsOf: url, limit: maxBytes, engine: engine) },
+            rebuildWords: {
+                try WordCounter.wordLayoutGPU(
+                    contentsOf: url,
+                    limit: maxBytes,
+                    longWordThreshold: configuration.longWordThreshold,
+                    engine: engine
+                )
+            },
             configuration: configuration,
             engine: engine,
             dedupSeconds: dedupSeconds
@@ -53,12 +65,22 @@ enum Trainer {
         try Tokenizer.checkInputSize(bytes.count)
 
         let dedupStart = CFAbsoluteTimeGetCurrent()
-        let words = try WordCounter.wordLayoutGPU(in: bytes, engine: engine)
+        let words = try WordCounter.wordLayoutGPU(
+            in: bytes,
+            longWordThreshold: configuration.longWordThreshold,
+            engine: engine
+        )
         let dedupSeconds = CFAbsoluteTimeGetCurrent() - dedupStart
 
         return try train(
             gpuWords: words,
-            rebuildWords: { try WordCounter.wordLayoutGPU(in: bytes, engine: engine) },
+            rebuildWords: {
+                try WordCounter.wordLayoutGPU(
+                    in: bytes,
+                    longWordThreshold: configuration.longWordThreshold,
+                    engine: engine
+                )
+            },
             configuration: configuration,
             engine: engine,
             dedupSeconds: dedupSeconds
