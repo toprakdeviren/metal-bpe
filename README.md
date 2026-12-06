@@ -22,26 +22,37 @@ let text = try tokenizer.decode(ids)
 
 Training and tokenizing 1 GB of [enwik9](https://mattmahoney.net/dc/textdata.html) on a MacBook Air M4 (8-core GPU, 16 GB unified memory).
 
+Full-corpus regression run (`METALBPE_REGRESSION=1`):
+
 | Vocabulary | Training | Tokens |
 |---|---:|---:|
-| 16K | 0.74 s | 281,770,888 |
-| 32K | 0.76 s | 264,532,587 |
-| 64K | 0.90 s | 252,842,047 |
+| 16K | 0.87 s | 281,770,888 |
+| 32K | 0.97 s | 264,532,587 |
+| 64K | 1.08 s | 252,842,047 |
 
-Training times include reading the corpus, pre-tokenization, word counting, vocabulary learning, and trie construction.
+Training times include reading the corpus, pre-tokenization, word counting, GPU long-word partitioning, vocabulary learning, and trie construction.
 
-Five-run production benchmark with a 64K vocabulary:
+End-to-end 1 GB `enwik9` benchmark (`BenchTests`, 64K vocabulary, 3 runs):
 
 | Operation | Performance |
 |---|---:|
-| Training | 0.95 s |
-| Tokenizing to SSD | 0.342 s |
-| Streaming throughput | 2.92 GB/s |
+| Training (median) | 1.14 s |
+| Tokenizing to SSD (best / median) | 0.493 s / 0.641 s |
 | In-memory encoding throughput | 5.8–6.6 GB/s |
-| Peak training RSS | ~1.04 GiB |
-| Peak physical footprint | ~1.78 GiB |
+| Peak training RSS | ~1.02 GiB |
+| Peak physical footprint | ~1.53–1.58 GiB |
 
-The first run, including Metal shader compilation, takes approximately 1.09 seconds.
+### Controlled A/B optimization impact (256 MiB `enwik9`, in-memory)
+
+Measured across 3 alternating A/B rounds against `dd5d24f` (median `[min..max]`):
+
+| Metric | Baseline (`dd5d24f`) | Current | Change |
+|---|---:|---:|---|
+| 16K training (GPU median) | 215.4 ms `[201.4..224.4]` | **190.8 ms** `[184.1..199.0]` | **-11.4% time** |
+| 64K training (GPU median) | 471.5 ms `[382.4..487.6]` | **349.4 ms** `[342.9..406.5]` | **-25.9% median time** |
+| 64K training (wall median) | 609.2 ms `[501.2..670.9]` | **491.5 ms** `[478.6..566.2]` | **-19.3% median time** |
+| Text encode (32 MiB) | 9.43 ms `[8.10..12.37]` | **7.68 ms** `[7.16..7.84]` | **-18.6% time (+22.8% throughput)** |
+| Decode with unused 64 KiB vocab entry | 5331.1 ms `[4857.0..6084.1]` | **31.98 ms** `[30.76..32.32]` | **166.7× faster** |
 
 ### Long-word performance
 
