@@ -109,8 +109,6 @@ final class TrainingRun {
         )
 
         memset(buffers.errorState.contents(), 0, TrainingPipeline.errorStateBytes)
-        var symbolTotal = UInt32(gpuWords.dedupedLength)
-        buffers.errorState.contents().advanced(by: 4).copyMemory(from: &symbolTotal, byteCount: 4)
     }
 
 

@@ -433,7 +433,6 @@ kernel void bpe_apply_words(
     uint seen_count = 0u;
     uint read_pos = first_hit;
     uint write_pos = first_hit;
-    uint merged_count = 0u;
     uint prev_orig = (first_hit > 0u) ? uint(word_syms[offset + first_hit - 1u]) : 0u;
     uint last_out = prev_orig;
     uint winner_sub = 0u;
@@ -477,7 +476,6 @@ kernel void bpe_apply_words(
             last_out = new_sym;
             read_pos += 2u;
             write_pos += 1u;
-            merged_count += 1u;
         } else {
             word_syms[offset + write_pos] = ushort(cur_sym);
             prev_orig = cur_sym;
@@ -490,17 +488,10 @@ kernel void bpe_apply_words(
     atomic_store_explicit(&word_meta[meta_base + META_LENGTH], write_pos, memory_order_relaxed);
 
     uint group_sub = simd_sum(winner_sub);
-    uint group_merged = simd_sum(merged_count);
 
-    if (simd_is_first()) {
-        if (group_sub != 0u) {
-            atomic_fetch_sub_explicit(&pair_counts[winner_slot], group_sub, memory_order_relaxed);
-            queue_dirty_block(winner_slot / slots_per_block, global_atomics, dirty_blocks, refresh_indirect);
-        }
-
-        if (group_merged != 0u) {
-            atomic_fetch_sub_explicit(&global_atomics.symbol_total, group_merged, memory_order_relaxed);
-        }
+    if (simd_is_first() && group_sub != 0u) {
+        atomic_fetch_sub_explicit(&pair_counts[winner_slot], group_sub, memory_order_relaxed);
+        queue_dirty_block(winner_slot / slots_per_block, global_atomics, dirty_blocks, refresh_indirect);
     }
 }
 

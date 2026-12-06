@@ -139,7 +139,6 @@ kernel void bpe_long_wave_apply(
     uint seen_count = 0u;
     uint read_pos = first_hit;
     uint write_pos = first_hit;
-    uint merged_count = 0u;
     uint prev_orig = (first_hit > 0u) ? uint(word_syms[offset + first_hit - 1u]) : 0u;
     uint last_out = prev_orig;
     uint winner_sub = 0u;
@@ -183,7 +182,6 @@ kernel void bpe_long_wave_apply(
             last_out = new_sym;
             read_pos += 2u;
             write_pos += 1u;
-            merged_count += 1u;
         } else {
             word_syms[offset + write_pos] = ushort(cur_sym);
             prev_orig = cur_sym;
@@ -195,13 +193,14 @@ kernel void bpe_long_wave_apply(
 
     atomic_store_explicit(&word_meta[meta_base + META_LENGTH], write_pos, memory_order_relaxed);
 
-    if (winner_sub != 0u) {
+    uint first_slot = simd_broadcast_first(cand.slot);
+    if (simd_all(cand.slot == first_slot)) {
+        uint group_sub = simd_sum(winner_sub);
+        if (simd_is_first() && group_sub != 0u) {
+            atomic_fetch_sub_explicit(&pair_counts[first_slot], group_sub, memory_order_relaxed);
+        }
+    } else if (winner_sub != 0u) {
         atomic_fetch_sub_explicit(&pair_counts[cand.slot], winner_sub, memory_order_relaxed);
-    }
-
-    uint group_merged = simd_sum(merged_count);
-    if (simd_is_first() && group_merged != 0u) {
-        atomic_fetch_sub_explicit(&global_atomics.symbol_total, group_merged, memory_order_relaxed);
     }
 }
 
@@ -262,7 +261,6 @@ kernel void bpe_long_wave_apply_b2(
 
     uint my_sub = 0u;
     uint my_slot = 0u;
-    uint my_merged = 0u;
     device atomic_uint *refresh_indirect = &indirect[INDIRECT_REFRESH_BASE];
 
     if (active) {
@@ -281,7 +279,6 @@ kernel void bpe_long_wave_apply_b2(
 
         my_sub = wt;
         my_slot = cand.slot;
-        my_merged = 1u;
 
         int q = long_nxt[p];
         int l = long_prv[p];
@@ -327,11 +324,6 @@ kernel void bpe_long_wave_apply_b2(
         }
     } else if (my_sub != 0u) {
         atomic_fetch_sub_explicit(&pair_counts[my_slot], my_sub, memory_order_relaxed);
-    }
-
-    uint group_merged = simd_sum(my_merged);
-    if (simd_is_first() && group_merged != 0u) {
-        atomic_fetch_sub_explicit(&global_atomics.symbol_total, group_merged, memory_order_relaxed);
     }
 }
 

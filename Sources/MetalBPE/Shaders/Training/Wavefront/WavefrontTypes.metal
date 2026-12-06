@@ -69,7 +69,14 @@ struct WaveParams {
 };
 
 
-/* Sorts 256 `(vals, idxs)` entries in descending `vals` order inside shared memory. */
+inline ulong simd_shuffle_xor_u64(ulong val, ushort mask) {
+    uint lo = simd_shuffle_xor(uint(val & 0xFFFFFFFFULL), mask);
+    uint hi = simd_shuffle_xor(uint(val >> 32u), mask);
+    return (ulong(hi) << 32u) | ulong(lo);
+}
+
+
+/* Sorts 256 `(vals, idxs)` entries in descending `vals` order using SIMD shuffles for intra-group stages. */
 inline void bitonic_sort_desc_256(
     uint tid,
     threadgroup ulong *vals,
@@ -77,16 +84,38 @@ inline void bitonic_sort_desc_256(
 ) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint k = 2u; k <= WORKGROUP_SIZE; k <<= 1u) {
-        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            uint ixj = tid ^ j;
+    ulong v = vals[tid];
+    uint idx = idxs[tid];
 
+    /* Stages k = 2..32 (15 compare-exchange steps): purely intra-SIMD, zero barriers. */
+    for (uint k = 2u; k <= SIMD_WIDTH; k <<= 1u) {
+        bool desc = ((tid & k) == 0u);
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            bool is_lower = ((tid & j) == 0u);
+            ulong ov = simd_shuffle_xor_u64(v, ushort(j));
+            uint oi = simd_shuffle_xor(idx, ushort(j));
+            bool want_max = (desc == is_lower);
+            bool take_other = want_max ? (ov > v) : (ov < v);
+            if (take_other) {
+                v = ov;
+                idx = oi;
+            }
+        }
+    }
+
+    /* Stages k = 64, 128, 256: cross-SIMD steps in shared memory, intra-SIMD steps via shuffle. */
+    for (uint k = SIMD_WIDTH << 1u; k <= WORKGROUP_SIZE; k <<= 1u) {
+        vals[tid] = v;
+        idxs[tid] = idx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool desc = ((tid & k) == 0u);
+        for (uint j = k >> 1u; j >= SIMD_WIDTH; j >>= 1u) {
+            uint ixj = tid ^ j;
             if (ixj > tid) {
-                bool desc = ((tid & k) == 0u);
                 ulong v_i = vals[tid];
                 ulong v_x = vals[ixj];
                 bool swap_needed = desc ? (v_i < v_x) : (v_i > v_x);
-
                 if (swap_needed) {
                     vals[tid] = v_x;
                     vals[ixj] = v_i;
@@ -95,28 +124,38 @@ inline void bitonic_sort_desc_256(
                     idxs[ixj] = i_i;
                 }
             }
-
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+
+        v = vals[tid];
+        idx = idxs[tid];
+
+        for (uint j = SIMD_WIDTH >> 1u; j > 0u; j >>= 1u) {
+            bool is_lower = ((tid & j) == 0u);
+            ulong ov = simd_shuffle_xor_u64(v, ushort(j));
+            uint oi = simd_shuffle_xor(idx, ushort(j));
+            bool want_max = (desc == is_lower);
+            bool take_other = want_max ? (ov > v) : (ov < v);
+            if (take_other) {
+                v = ov;
+                idx = oi;
+            }
+        }
     }
+
+    vals[tid] = v;
+    idxs[tid] = idx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 
 inline uint simd_max_u32(uint val) {
-    for (ushort offset = SIMD_WIDTH / 2u; offset > 0u; offset >>= 1u) {
-        val = max(val, simd_shuffle_down(val, offset));
-    }
-
-    return val;
+    return simd_max(val);
 }
 
 
 inline uint simd_min_u32(uint val) {
-    for (ushort offset = SIMD_WIDTH / 2u; offset > 0u; offset >>= 1u) {
-        val = min(val, simd_shuffle_down(val, offset));
-    }
-
-    return val;
+    return simd_min(val);
 }
 
 

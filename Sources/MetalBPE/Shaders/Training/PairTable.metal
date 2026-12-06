@@ -202,7 +202,7 @@ inline uint apply_add(
     uint slot = table_insert_or_add(pair_id, weight, pair_ids, pair_counts, global_atomics, table_mask, old_count);
 
     if (slot != INVALID_TOKEN) {
-        uint block = slot / slots_per_block;
+        uint block = slot >> ctz(slots_per_block);
         ulong packed = pack_block_max(old_count + weight, pair_id);
 
         if (packed > block_max_snap[block]) {
