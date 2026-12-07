@@ -351,7 +351,7 @@ struct WavefrontTests {
             [UInt8](ReferenceBPETests.threeLetters.utf8),
         ]
 
-        for kVal in [8, 16, 32, 64] {
+        for kVal in [8, 16, 32, 48, 64] {
             for bytes in corpora {
                 let words = try WordCounter.wordLayoutGPU(in: bytes, engine: eng)
                 var oracle = SequentialWaveOracle(gpuWords: words)
@@ -388,7 +388,7 @@ struct WavefrontTests {
         }
 
         /* Synthetic 512-in-1 ascending Block 13 (`cur_n + added > 256` split-fold) + `ulong4` + `pool_n > 256`. */
-        for testK in [16, 32, 64] {
+        for testK in [16, 32, 48, 64] {
             let dummyWords = try WordCounter.wordLayoutGPU(in: [UInt8]("aa aa bb bb".utf8), engine: eng)
             let spb = 512
             let tableSize = TrainingPipeline.blockCount * spb
