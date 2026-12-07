@@ -12,6 +12,21 @@
  */
 
 import Foundation
+import Metal
+
+
+/* GPU-resident encoded token buffer returned by zero-copy `Tokenizer.encode(metalBuffer:byteCount:)`. */
+public struct EncodedBuffer: @unchecked Sendable {
+    public let tokens: MTLBuffer
+    public let count: Int
+}
+
+
+/* GPU-resident decoded byte buffer returned by zero-copy `Tokenizer.decode(metalBuffer:tokenCount:)`. */
+public struct DecodedBuffer: @unchecked Sendable {
+    public let bytes: MTLBuffer
+    public let byteCount: Int
+}
 
 
 public final class Tokenizer: @unchecked Sendable {
@@ -99,6 +114,12 @@ public final class Tokenizer: @unchecked Sendable {
      * VOCABULARY
      * ============================================================ */
 
+    /* Metal device backing this tokenizer (use to allocate compatible `MTLBuffer`s). */
+    public var device: MTLDevice {
+        return encoder.engine.device
+    }
+
+
     /* Total number of token ids, including the 16 reserved special tokens. */
     public var vocabSize: Int {
         return vocab.size
@@ -145,6 +166,29 @@ public final class Tokenizer: @unchecked Sendable {
             defer { lock.unlock() }
             return try encoder.encode(buffer: byteBuffer)
         }
+    }
+
+
+/*
+ * Synchronous GPU-to-GPU encode:
+ *   - `input` must belong to `tokenizer.device`. When `input.length >= ((byteCount + 7) & ~7)`,
+ *     the GPU reads `input` directly with zero copies (`.shared` or `.private`); shorter `.shared`
+ *     buffers fall back to an internal staging copy.
+ *   - `into` (optional) must belong to `tokenizer.device`, hold at least `max(16, byteCount * 4)`
+ *     bytes, and must not alias `input`. When omitted, a fresh caller-owned `.shared` buffer is
+ *     returned and is never overwritten by subsequent calls.
+ *   - Synchronous: GPU work is complete when the call returns.
+ */
+    public func encode(
+        metalBuffer input: MTLBuffer,
+        byteCount: Int,
+        into output: MTLBuffer? = nil,
+        chunkSize: Int = 512
+    ) throws -> EncodedBuffer {
+        lock.lock()
+        defer { lock.unlock() }
+        let res = try encoder.encode(metalBuffer: input, byteCount: byteCount, into: output, chunkSize: chunkSize)
+        return EncodedBuffer(tokens: res.tokens, count: res.count)
     }
 
 
@@ -212,5 +256,20 @@ public final class Tokenizer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return try decoder.decode(ids: ids)
+    }
+
+
+    /*
+     * Synchronous GPU-to-GPU decode:
+     *   - `ids` must belong to `tokenizer.device` and hold at least `tokenCount * 4` bytes
+     *     (`.shared` or `.private`).
+     *   - Returns a fresh caller-owned `.shared` `MTLBuffer` (never mutated by subsequent calls).
+     *   - Synchronous: GPU work is complete when the call returns.
+     */
+    public func decode(metalBuffer ids: MTLBuffer, tokenCount: Int) throws -> DecodedBuffer {
+        lock.lock()
+        defer { lock.unlock() }
+        let res = try decoder.decode(metalBuffer: ids, tokenCount: tokenCount)
+        return DecodedBuffer(bytes: res.bytes, byteCount: res.byteCount)
     }
 }

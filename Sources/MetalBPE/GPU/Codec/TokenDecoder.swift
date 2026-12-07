@@ -263,6 +263,87 @@ final class TokenDecoder {
     }
 
 
+    /*
+     * Synchronous zero-copy GPU-to-GPU decode:
+     *   - Reads `UInt32` token ids directly from `ids` (`.shared` or `.private`, same `MTLDevice`).
+     *   - Computes exact decoded byte length on the GPU and scatters into a newly allocated,
+     *     caller-owned `.shared` `MTLBuffer` (never mutated by subsequent calls).
+     *   - Returns only after GPU completion so the output buffer is immediately readable.
+     */
+    func decode(
+        metalBuffer ids: MTLBuffer,
+        tokenCount: Int
+    ) throws -> (bytes: MTLBuffer, byteCount: Int) {
+        if ids.device !== engine.device {
+            throw MetalBPEError.gpuUnavailable("ids MTLBuffer belongs to a different Metal device")
+        }
+        if tokenCount < 0 || tokenCount * 4 > ids.length {
+            throw MetalBPEError.inputTooLarge(tokenCount)
+        }
+        if tokenCount == 0 {
+            return (try engine.makeBuffer(length: 16), 0)
+        }
+
+        let slot = slots[0]
+        let blockCount = (tokenCount + Self.blockTokens - 1) / Self.blockTokens
+        try engine.growBuffer(&slot.blockSums, to: blockCount * 4, minimum: 4096, tailPadding: 0)
+        try engine.growBuffer(&slot.blockPrefix, to: blockCount * 4, minimum: 4096, tailPadding: 0)
+        slot.totalBytes.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+
+        var tokenCountArg = UInt32(tokenCount)
+        var vocabSizeArg = vocabSize
+        var scanParams = PrefixSumParams(num_chunks: UInt32(blockCount))
+        let blockGrid = GPUDispatch.grid1D(blockCount)
+
+        // Pass 1: compute block byte sums and exact total decoded byte count directly from `ids`.
+        let scanCB = try engine.makeCommandBuffer()
+        let scanEnc = try scanCB.makeComputeEncoder()
+        scanEnc.setComputePipelineState(blockSums)
+        scanEnc.setBuffer(ids, offset: 0, index: 0)
+        scanEnc.setBuffer(vocabOffsets, offset: 0, index: 1)
+        scanEnc.setBuffer(slot.blockSums, offset: 0, index: 2)
+        scanEnc.setBytes(&tokenCountArg, length: 4, index: 3)
+        scanEnc.setBytes(&vocabSizeArg, length: 4, index: 4)
+        scanEnc.dispatchThreadgroups(blockGrid, threadsPerThreadgroup: GPUDispatch.threadgroup256)
+
+        scanEnc.setComputePipelineState(prefixSum)
+        scanEnc.setBuffer(slot.blockSums, offset: 0, index: 0)
+        scanEnc.setBuffer(slot.blockPrefix, offset: 0, index: 1)
+        scanEnc.setBuffer(slot.totalBytes, offset: 0, index: 2)
+        scanEnc.setBytes(&scanParams, length: MemoryLayout<PrefixSumParams>.stride, index: 3)
+        scanEnc.dispatchThreadgroups(GPUDispatch.singleGroup, threadsPerThreadgroup: GPUDispatch.threadgroup256)
+        scanEnc.endEncoding()
+        scanCB.commit()
+        scanCB.waitUntilCompleted()
+        try check(scanCB)
+
+        let decodedBytes = slot.byteCount
+        let outputBuffer = try engine.makeBuffer(length: max(16, decodedBytes))
+        if decodedBytes == 0 {
+            return (outputBuffer, 0)
+        }
+
+        // Pass 2: scatter decoded bytes directly into the exact-sized `outputBuffer`.
+        let scatterCB = try engine.makeCommandBuffer()
+        let scatterEnc = try scatterCB.makeComputeEncoder()
+        scatterEnc.setComputePipelineState(scatter)
+        scatterEnc.setBuffer(ids, offset: 0, index: 0)
+        scatterEnc.setBuffer(vocabBytes, offset: 0, index: 1)
+        scatterEnc.setBuffer(vocabOffsets, offset: 0, index: 2)
+        scatterEnc.setBuffer(slot.blockPrefix, offset: 0, index: 3)
+        scatterEnc.setBuffer(outputBuffer, offset: 0, index: 4)
+        scatterEnc.setBytes(&tokenCountArg, length: 4, index: 5)
+        scatterEnc.setBytes(&vocabSizeArg, length: 4, index: 6)
+        scatterEnc.dispatchThreadgroups(blockGrid, threadsPerThreadgroup: GPUDispatch.threadgroup256)
+        scatterEnc.endEncoding()
+        scatterCB.commit()
+        scatterCB.waitUntilCompleted()
+        try check(scatterCB)
+
+        return (outputBuffer, decodedBytes)
+    }
+
+
     private func check(_ commandBuffer: MTLCommandBuffer) throws {
         try commandBuffer.checkStatus(context: "decode")
     }

@@ -197,4 +197,57 @@ struct OptimizationBoundaryTests {
         #expect(retryRes.vocab.fingerprint == cleanRes.vocab.fingerprint)
         #expect(retryRes.mergesCompleted == cleanRes.mergesCompleted)
     }
+
+    @Test("Zero-copy MTLBuffer encode and decode match Swift array API across empty, unaligned, and multi-chunk inputs")
+    func zeroCopyMetalBufferCodec() throws {
+        let sample = String(repeating: "The quick brown fox jumps over the lazy dog! 12345\n", count: 400)
+        let bytes = [UInt8](sample.utf8)
+        let tokenizer = try Tokenizer.train(bytes: bytes, entryCount: 512)
+        let device = tokenizer.device
+
+        // 1. Empty input
+        let emptyBuf = try #require(device.makeBuffer(length: 16, options: .storageModeShared))
+        let emptyEnc = try tokenizer.encode(metalBuffer: emptyBuf, byteCount: 0)
+        #expect(emptyEnc.count == 0)
+        let emptyDec = try tokenizer.decode(metalBuffer: emptyEnc.tokens, tokenCount: 0)
+        #expect(emptyDec.byteCount == 0)
+
+        // 2. Unaligned length (exact buffer length, not 8-byte padded -> exercises safe fallback)
+        let oddBytes = Array(bytes.prefix(13))
+        let oddBuf = try #require(device.makeBuffer(bytes: oddBytes, length: oddBytes.count, options: .storageModeShared))
+        let oddEnc = try tokenizer.encode(metalBuffer: oddBuf, byteCount: oddBytes.count)
+        let oddRef = try tokenizer.encode(bytes: oddBytes)
+        let oddGot = Array(UnsafeBufferPointer(
+            start: oddEnc.tokens.contents().bindMemory(to: UInt32.self, capacity: oddEnc.count),
+            count: oddEnc.count
+        ))
+        #expect(oddGot == oddRef)
+        let oddDec = try tokenizer.decode(metalBuffer: oddEnc.tokens, tokenCount: oddEnc.count)
+        let oddDecBytes = Array(UnsafeBufferPointer(
+            start: oddDec.bytes.contents().bindMemory(to: UInt8.self, capacity: oddDec.byteCount),
+            count: oddDec.byteCount
+        ))
+        #expect(oddDecBytes == oddBytes)
+
+        // 3. Zero-copy 8-byte-padded multi-chunk input
+        let paddedLen = (bytes.count + 7) & ~7
+        let inBuf = try #require(device.makeBuffer(length: paddedLen, options: .storageModeShared))
+        inBuf.contents().copyMemory(from: bytes, byteCount: bytes.count)
+        let enc = try tokenizer.encode(metalBuffer: inBuf, byteCount: bytes.count)
+        let refTokens = try tokenizer.encode(bytes: bytes)
+        #expect(enc.count == refTokens.count)
+        let gotTokens = Array(UnsafeBufferPointer(
+            start: enc.tokens.contents().bindMemory(to: UInt32.self, capacity: enc.count),
+            count: enc.count
+        ))
+        #expect(gotTokens == refTokens)
+
+        let dec = try tokenizer.decode(metalBuffer: enc.tokens, tokenCount: enc.count)
+        #expect(dec.byteCount == bytes.count)
+        let decBytes = Array(UnsafeBufferPointer(
+            start: dec.bytes.contents().bindMemory(to: UInt8.self, capacity: dec.byteCount),
+            count: dec.byteCount
+        ))
+        #expect(decBytes == bytes)
+    }
 }

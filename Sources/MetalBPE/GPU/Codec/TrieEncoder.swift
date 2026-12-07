@@ -54,6 +54,85 @@ final class TrieEncoder {
 
 
     /*
+     * Synchronous zero-copy GPU-to-GPU encode:
+     *   - Reads `input` directly on the GPU when `input.length >= ((byteCount + 7) & ~7)`
+     *     (required by the 8-byte `uint2` read window in `Encoding.metal`; supports `.shared`
+     *     and `.private` inputs). Shorter `.shared` buffers fall back to an internal staging copy.
+     *   - Writes `UInt32` token ids into `output` when provided (must be >= `max(16, byteCount * 4)`
+     *     bytes and must not alias `input`), or into a newly allocated owned `MTLBuffer`.
+     *   - Returns only after GPU completion so the output buffer is immediately readable.
+     */
+    func encode(
+        metalBuffer input: MTLBuffer,
+        byteCount: Int,
+        into output: MTLBuffer? = nil,
+        chunkSize: Int = 512
+    ) throws -> (tokens: MTLBuffer, count: Int) {
+        if input.device !== engine.device {
+            throw MetalBPEError.gpuUnavailable("input MTLBuffer belongs to a different Metal device")
+        }
+        if byteCount < 0 || byteCount > input.length {
+            throw MetalBPEError.inputTooLarge(byteCount)
+        }
+        try Tokenizer.checkInputSize(byteCount)
+
+        if let provided = output {
+            if provided.device !== engine.device {
+                throw MetalBPEError.gpuUnavailable("output MTLBuffer belongs to a different Metal device")
+            }
+            if provided === input {
+                throw MetalBPEError.gpuUnavailable("input and output MTLBuffers must not alias")
+            }
+        }
+
+        if byteCount == 0 {
+            return (try output ?? engine.makeBuffer(length: 16), 0)
+        }
+
+        let neededOutputBytes = max(16, byteCount * 4)
+        let outputBuffer: MTLBuffer
+        if let provided = output {
+            if provided.length < neededOutputBytes {
+                throw MetalBPEError.inputTooLarge(byteCount)
+            }
+            outputBuffer = provided
+        } else {
+            outputBuffer = try engine.makeBuffer(length: neededOutputBytes)
+        }
+
+        let slot = slots[0]
+        let alignedReadBytes = (byteCount + 7) & ~7
+        let inputOverride: MTLBuffer?
+        if input.length >= alignedReadBytes {
+            inputOverride = input
+        } else {
+            if input.storageMode == .private {
+                throw MetalBPEError.gpuUnavailable(
+                    "private input MTLBuffer length (\(input.length)) must be >= 8-byte aligned tail (\(alignedReadBytes))"
+                )
+            }
+            try slot.growInput(byteCount).contents().copyMemory(from: input.contents(), byteCount: byteCount)
+            inputOverride = nil
+        }
+
+        try slot.prepareChunks(byteCount: byteCount, chunkSize: chunkSize)
+
+        let commandBuffer = try engine.makeCommandBuffer()
+        try pass.encode(
+            into: commandBuffer,
+            slot: slot,
+            inputOverride: inputOverride,
+            outputOverride: outputBuffer
+        )
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        try commandBuffer.checkStatus(context: "encode")
+
+        return (outputBuffer, slot.tokenCount)
+    }
+
+
+    /*
      * Encodes an in-memory buffer on the GPU: inputs up to `passBytes` finish in one
      * GPU round trip; larger inputs stream word-aligned passes across three ring slots.
      */

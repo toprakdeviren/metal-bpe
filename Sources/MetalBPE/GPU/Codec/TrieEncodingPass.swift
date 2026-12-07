@@ -120,7 +120,12 @@ struct TrieEncodingPass {
     }
 
 
-    func encode(into commandBuffer: MTLCommandBuffer, slot: TrieEncodingSlot) throws {
+    func encode(
+        into commandBuffer: MTLCommandBuffer,
+        slot: TrieEncodingSlot,
+        inputOverride: MTLBuffer? = nil,
+        outputOverride: MTLBuffer? = nil
+    ) throws {
         let encoder = try commandBuffer.makeComputeEncoder()
 
         var trieParams = TrieParams(
@@ -136,7 +141,7 @@ struct TrieEncodingPass {
 
         let chunkThreads = (slot.chunkCount + 255) / 256 * 256
         encoder.setComputePipelineState(tokenizeChunks)
-        encoder.setBuffer(slot.input, offset: 0, index: 0)
+        encoder.setBuffer(inputOverride ?? slot.input, offset: 0, index: 0)
         encoder.setBuffer(slot.chunkTokens, offset: 0, index: 1)
         encoder.setBuffer(slot.chunkCounts, offset: 0, index: 2)
         encoder.setBytes(&trieParams, length: MemoryLayout<TrieParams>.stride, index: 3)
@@ -164,7 +169,7 @@ struct TrieEncodingPass {
         encoder.setBuffer(slot.chunkTokens, offset: 0, index: 0)
         encoder.setBuffer(slot.chunkCounts, offset: 0, index: 1)
         encoder.setBuffer(slot.chunkOffsets, offset: 0, index: 2)
-        encoder.setBuffer(slot.output, offset: 0, index: 3)
+        encoder.setBuffer(outputOverride ?? slot.output, offset: 0, index: 3)
         encoder.setBytes(&compactParams, length: MemoryLayout<CompactTrieParams>.stride, index: 4)
         encoder.setBuffer(slot.chunkStarts, offset: 0, index: 5)
         encoder.dispatchThreadgroups(
