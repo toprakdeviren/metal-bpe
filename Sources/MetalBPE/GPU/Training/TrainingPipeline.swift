@@ -215,9 +215,15 @@ enum TrainingPipeline {
         encoder.setBuffer(buffers.blockMaxSnap, offset: 0, index: 9)
         encoder.dispatchThreads(GPUDispatch.roundedGrid(clearItems), threadsPerThreadgroup: GPUDispatch.threadgroup256)
 
+        var countItems = context.uniqueWords
         if let lb = buffers.longBuffers {
+            var nLongArg = UInt32(lb.nLong)
             encoder.setComputePipelineState(context.kernels.longM0Count)
             encoder.setBuffer(lb.longSym, offset: 0, index: 19)
+            encoder.setBuffer(lb.longNxt, offset: 0, index: 21)
+            encoder.setBuffer(lb.longWord, offset: 0, index: 22)
+            encoder.setBytes(&nLongArg, length: 4, index: 24)
+            countItems += lb.nLong
         } else {
             encoder.setComputePipelineState(context.kernels.m0Count)
         }
@@ -225,7 +231,7 @@ enum TrainingPipeline {
         encoder.setBuffer(context.wordMeta, offset: 0, index: 1)
         encoder.setBuffer(scratch, offset: 0, index: 2)
         encoder.setBytes(&wordTotal, length: 4, index: 3)
-        encoder.dispatchThreads(GPUDispatch.roundedGrid(context.uniqueWords), threadsPerThreadgroup: GPUDispatch.threadgroup256)
+        encoder.dispatchThreads(GPUDispatch.roundedGrid(countItems), threadsPerThreadgroup: GPUDispatch.threadgroup256)
 
         encoder.setComputePipelineState(context.kernels.m0Seed)
         encoder.setBuffer(scratch, offset: 0, index: 0)
@@ -239,10 +245,14 @@ enum TrainingPipeline {
         encoder.setBuffer(buffers.stepParams, offset: 0, index: 8)
         encoder.dispatchThreads(GPUDispatch.roundedGrid(65_536), threadsPerThreadgroup: GPUDispatch.threadgroup256)
 
-        let fillItems = max(context.uniqueWords, blockCount)
+        var fillItems = max(context.uniqueWords, blockCount)
         if let lb = buffers.longBuffers {
+            var nLongArg = UInt32(lb.nLong)
             encoder.setComputePipelineState(context.kernels.longM0Fill)
             encoder.setBuffer(lb.longSym, offset: 0, index: 19)
+            encoder.setBuffer(lb.longNxt, offset: 0, index: 21)
+            encoder.setBytes(&nLongArg, length: 4, index: 24)
+            fillItems = max(context.uniqueWords + lb.nLong, blockCount)
         } else {
             encoder.setComputePipelineState(context.kernels.m0Fill)
         }

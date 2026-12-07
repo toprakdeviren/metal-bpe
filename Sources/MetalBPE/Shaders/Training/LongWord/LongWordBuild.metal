@@ -78,39 +78,59 @@ kernel void bpe_long_init(
 }
 
 
-/* Direct Merge-0 Pass 1: counts byte pairs; sizes `list_arena` per-word for short words and per-position for long words. */
+/* Direct Merge-0 Pass 1: counts byte pairs; short words per-word (`tid < word_total`), long words per-position (`tid >= word_total`). */
 [[required_threads_per_threadgroup(WORKGROUP_SIZE)]]
 kernel void bpe_long_m0_count(
-    uint word_id [[thread_position_in_grid]],
+    uint tid [[thread_position_in_grid]],
     device const ushort *word_syms [[buffer(0)]],
     device atomic_uint *word_meta [[buffer(1)]],
     device atomic_uint *scratch [[buffer(2)]],
     constant uint &word_total [[buffer(3)]],
-    device const ushort *long_sym [[buffer(19)]]
+    device const ushort *long_sym [[buffer(19)]],
+    device const int *long_nxt [[buffer(21)]],
+    device const uint *long_word [[buffer(22)]],
+    constant uint &n_long [[buffer(24)]]
 ) {
-    if (word_id >= word_total) {
+    if (tid >= word_total) {
+        uint lpos = tid - word_total;
+        bool active = false;
+        uint bp = 0u;
+        uint wt = 0u;
+        if (lpos < n_long) {
+            int nxt = long_nxt[lpos];
+            if (nxt >= 0) {
+                uint left_b  = uint(long_sym[lpos]) & BYTE_MASK;
+                uint right_b = uint(long_sym[uint(nxt)]) & BYTE_MASK;
+                bp = (left_b << 8u) | right_b;
+                uint wi = long_word[lpos];
+                wt = atomic_load_explicit(&word_meta[wi * WORD_META_STRIDE + META_WEIGHT], memory_order_relaxed);
+                active = true;
+            }
+        }
+        uint first_bp = simd_broadcast_first(bp);
+        uint aligned_bp = active ? bp : first_bp;
+        if (simd_all(aligned_bp == first_bp)) {
+            uint sum_wt = simd_sum(wt);
+            uint sum_cnt = simd_sum(active ? 1u : 0u);
+            if (simd_is_first() && sum_cnt != 0u) {
+                atomic_fetch_add_explicit(&scratch[first_bp], sum_wt, memory_order_relaxed);
+                atomic_fetch_add_explicit(&scratch[M0_LENS_OFFSET + first_bp], sum_cnt, memory_order_relaxed);
+            }
+        } else if (active) {
+            atomic_fetch_add_explicit(&scratch[bp], wt, memory_order_relaxed);
+            atomic_fetch_add_explicit(&scratch[M0_LENS_OFFSET + bp], 1u, memory_order_relaxed);
+        }
         return;
     }
 
+    const uint word_id = tid;
     const uint meta_base = word_id * WORD_META_STRIDE;
     uint offset = atomic_load_explicit(&word_meta[meta_base + META_OFFSET], memory_order_relaxed);
     uint length = atomic_load_explicit(&word_meta[meta_base + META_LENGTH], memory_order_relaxed);
     uint weight = atomic_load_explicit(&word_meta[meta_base + META_WEIGHT], memory_order_relaxed);
     uint stamp  = atomic_load_explicit(&word_meta[meta_base + META_STAMP], memory_order_relaxed);
 
-    if (length < 2u) {
-        return;
-    }
-
-    if ((stamp & LONG_WORD_TAG) != 0u) {
-        uint lbase = stamp & LONG_WORD_MASK;
-        for (uint pos = 0u; pos + 1u < length; pos++) {
-            uint left_b  = uint(long_sym[lbase + pos]) & BYTE_MASK;
-            uint right_b = uint(long_sym[lbase + pos + 1u]) & BYTE_MASK;
-            uint bp = (left_b << 8u) | right_b;
-            atomic_fetch_add_explicit(&scratch[bp], weight, memory_order_relaxed);
-            atomic_fetch_add_explicit(&scratch[M0_LENS_OFFSET + bp], 1u, memory_order_relaxed);
-        }
+    if (length < 2u || (stamp & LONG_WORD_TAG) != 0u) {
         return;
     }
 
@@ -135,7 +155,7 @@ kernel void bpe_long_m0_count(
 }
 
 
-/* Direct Merge-0 Pass 3: populates `list_arena` with `word_id` (short) or `LONG_WORD_TAG | lpos` (long). */
+/* Direct Merge-0 Pass 3: populates `list_arena` with `word_id` (short, `tid < word_total`) or `LONG_WORD_TAG | lpos` (long, `tid >= word_total`). */
 [[required_threads_per_threadgroup(WORKGROUP_SIZE)]]
 kernel void bpe_long_m0_fill(
     uint tid [[thread_position_in_grid]],
@@ -149,7 +169,9 @@ kernel void bpe_long_m0_fill(
     device GlobalAtomics &global_atomics [[buffer(7)]],
     constant uint &word_total [[buffer(8)]],
     constant StepParams &params [[buffer(9)]],
-    device const ushort *long_sym [[buffer(19)]]
+    device const ushort *long_sym [[buffer(19)]],
+    device const int *long_nxt [[buffer(21)]],
+    constant uint &n_long [[buffer(24)]]
 ) {
     if (atomic_load_explicit(&global_atomics.error_flag, memory_order_relaxed) != ERR_NONE) {
         return;
@@ -165,6 +187,23 @@ kernel void bpe_long_m0_fill(
 #endif
 
     if (tid >= word_total) {
+        uint lpos = tid - word_total;
+        if (lpos >= n_long) {
+            return;
+        }
+        int nxt = long_nxt[lpos];
+        if (nxt < 0) {
+            return;
+        }
+        uint bp = ((uint(long_sym[lpos]) & BYTE_MASK) << 8u)
+                | (uint(long_sym[uint(nxt)]) & BYTE_MASK);
+        uint slot = scratch[M0_SLOTS_OFFSET + bp];
+        if (slot != INVALID_TOKEN) {
+            uint arena_pos = atomic_fetch_add_explicit(&list_info[slot * LIST_INFO_STRIDE + LIST_END], 1u, memory_order_relaxed);
+            if (arena_pos < params.list_cap) {
+                list_arena[arena_pos] = LONG_WORD_TAG | lpos;
+            }
+        }
         return;
     }
 
@@ -173,23 +212,7 @@ kernel void bpe_long_m0_fill(
     uint length = word_meta[meta_base + META_LENGTH];
     uint stamp  = word_meta[meta_base + META_STAMP];
 
-    if (length < 2u) {
-        return;
-    }
-
-    if ((stamp & LONG_WORD_TAG) != 0u) {
-        uint lbase = stamp & LONG_WORD_MASK;
-        for (uint pos = 0u; pos + 1u < length; pos++) {
-            uint bp = ((uint(long_sym[lbase + pos]) & BYTE_MASK) << 8u)
-                    | (uint(long_sym[lbase + pos + 1u]) & BYTE_MASK);
-            uint slot = scratch[M0_SLOTS_OFFSET + bp];
-            if (slot != INVALID_TOKEN) {
-                uint arena_pos = atomic_fetch_add_explicit(&list_info[slot * LIST_INFO_STRIDE + LIST_END], 1u, memory_order_relaxed);
-                if (arena_pos < params.list_cap) {
-                    list_arena[arena_pos] = LONG_WORD_TAG | (lbase + pos);
-                }
-            }
-        }
+    if (length < 2u || (stamp & LONG_WORD_TAG) != 0u) {
         return;
     }
 
