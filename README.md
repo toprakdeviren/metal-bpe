@@ -54,6 +54,15 @@ Measured across 3 alternating A/B rounds against `dd5d24f` (median `[min..max]`)
 | Text encode (32 MiB) | 9.43 ms `[8.10..12.37]` | **7.68 ms** `[7.16..7.84]` | **-18.6% time (+22.8% throughput)** |
 | Decode with unused 64 KiB vocab entry | 5331.1 ms `[4857.0..6084.1]` | **31.98 ms** `[30.76..32.32]` | **166.7× faster** |
 
+### Edge-case & zero-copy `MTLBuffer` codec performance
+
+| Workload | Before / Array API | Current / Zero-copy API | Change |
+|---|---:|---:|---|
+| Single 64 KiB homogeneous word (GPU) | 62.90 ms `[61.50..65.27]` | **33.13 ms** `[32.60..35.57]` | **-47.3% GPU time (1.90×)** |
+| 64 × 16 KiB long words, 1 MiB (GPU) | 76.79 ms `[76.59..77.05]` | **72.30 ms** `[71.97..73.66]` | **-5.8% GPU time** |
+| Encode 32 MiB (`MTLBuffer`, reusable `into:`) | 8.71 ms (3.85 GB/s) | **5.49 ms (6.12 GB/s)** | **-37.0% time (+58.7% throughput)** |
+| Decode 32 MiB (`MTLBuffer`) | 5.95 ms (5.64 GB/s) | **4.99 ms (6.72 GB/s)** | **-16.1% time (+19.2% throughput)** |
+
 ### Long-word performance
 
 The hybrid trainer uses position-indexed parallel updates for long words, avoiding the repeated full-word scans of the original trainer.
@@ -95,7 +104,7 @@ Then add `MetalBPE` to your target dependencies.
 
 ## API
 
-The public API consists of `Tokenizer`, `VocabSize`, and `MetalBPEError`.
+The public API consists of `Tokenizer`, `VocabSize`, `EncodedBuffer`, `DecodedBuffer`, and `MetalBPEError`.
 
 ### Training
 
@@ -134,6 +143,21 @@ let original = try tokenizer.decodeBytes(ids)
 ```
 
 Token IDs are represented as `UInt32`.
+
+### Zero-copy Metal buffers
+
+Keep inputs and outputs on the GPU without Swift array materialization (synchronous; buffers must belong to `tokenizer.device`):
+
+```swift
+let device = tokenizer.device
+let inputBuf = device.makeBuffer(length: (bytes.count + 7) & ~7, options: .storageModeShared)!
+inputBuf.contents().copyMemory(from: bytes, byteCount: bytes.count)
+
+// Optional reusable output buffer (`>= max(16, bytes.count * 4)` bytes, must not alias `inputBuf`)
+let outputBuf = device.makeBuffer(length: max(16, bytes.count * 4), options: .storageModeShared)!
+let encoded = try tokenizer.encode(metalBuffer: inputBuf, byteCount: bytes.count, into: outputBuf)
+let decoded = try tokenizer.decode(metalBuffer: encoded.tokens, tokenCount: encoded.count)
+```
 
 ### Streaming files
 
